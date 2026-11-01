@@ -95,6 +95,9 @@ import {
 } from "./providerChatSlice";
 
 let runtimeHealthTimer: ReturnType<typeof setInterval> | null = null;
+const runtimeHealthFailures = new Map<string, number>();
+const runtimeRecoveryInFlight = new Set<string>();
+const RUNTIME_HEALTH_FAILURE_LIMIT = 3;
 
 function isVscodeRuntime() {
   return (
@@ -2255,24 +2258,68 @@ export const useChatStore = create<ChatState>((set, get) => ({
         const slice = getProviderSlice(get, providerId);
         try {
           const status = await pollProviderRuntimeStatus(providerId);
-          if (!status.running && slice.connectedIntent) {
-            stopStreamingHistorySync(providerId);
-            cancelScheduledCompleteTurn(providerId);
-            patchProvider(set, providerId, {
-              connectedIntent: false,
-              streaming: false,
-              pendingApproval: null,
-              runtime: status,
-            });
+          if (status.running) {
+            runtimeHealthFailures.delete(providerId);
+            if (
+              status.running !== slice.runtime.running ||
+              status.base_url !== slice.runtime.base_url ||
+              status.owned !== slice.runtime.owned
+            ) {
+              patchProvider(set, providerId, { runtime: status });
+            }
             return;
           }
-          if (
-            status.running !== slice.runtime.running ||
-            status.base_url !== slice.runtime.base_url ||
-            status.owned !== slice.runtime.owned
-          ) {
-            patchProvider(set, providerId, { runtime: status });
+
+          if (!slice.connectedIntent || slice.runtimeAction) {
+            runtimeHealthFailures.delete(providerId);
+            return;
           }
+
+          const failures =
+            (runtimeHealthFailures.get(providerId) ?? 0) + 1;
+          runtimeHealthFailures.set(providerId, failures);
+          if (failures < RUNTIME_HEALTH_FAILURE_LIMIT) return;
+          if (runtimeRecoveryInFlight.has(providerId)) return;
+
+          runtimeRecoveryInFlight.add(providerId);
+          try {
+            const workspace = resolveProviderWorkspace(
+              get,
+              providerId,
+              rootPath,
+            );
+            const runtime = await startProviderRuntime(
+              providerId,
+              workspace,
+              false,
+            );
+            if (runtime.running) {
+              runtimeHealthFailures.delete(providerId);
+              patchProvider(set, providerId, { runtime, error: null });
+              const current = getProviderSlice(get, providerId);
+              if (current.thread?.id) {
+                await ensureEventSubscription(
+                  providerId,
+                  current.thread.id,
+                );
+              }
+              return;
+            }
+          } catch {
+            // fall through to disconnect
+          } finally {
+            runtimeRecoveryInFlight.delete(providerId);
+          }
+
+          runtimeHealthFailures.delete(providerId);
+          stopStreamingHistorySync(providerId);
+          cancelScheduledCompleteTurn(providerId);
+          patchProvider(set, providerId, {
+            connectedIntent: false,
+            streaming: false,
+            pendingApproval: null,
+            runtime: status,
+          });
         } catch {
           // ignore polling errors
         }
