@@ -1038,9 +1038,30 @@ pub async fn list_sessions(
     }
 
     let json: Value = response.json().await.map_err(|e| e.to_string())?;
-    let items = json.as_array().cloned().unwrap_or_default();
+    let mut items = json.as_array().cloned().unwrap_or_default();
 
-    Ok(items
+    let fallback_limit = std::cmp::max(limit, 500).to_string();
+    if let Ok(fallback) = client
+        .get(format!("{url}/experimental/session"))
+        .query(&[
+            ("limit", fallback_limit.as_str()),
+            ("roots", "true"),
+            ("archived", "false"),
+        ])
+        .send()
+        .await
+    {
+        if fallback.status().is_success() {
+            if let Ok(fallback_json) = fallback.json::<Value>().await {
+                if let Some(extra) = fallback_json.as_array() {
+                    items.extend(extra.iter().cloned());
+                }
+            }
+        }
+    }
+
+    let mut seen = BTreeSet::new();
+    let mut sessions: Vec<ThreadSummary> = items
         .into_iter()
         .filter_map(|item| {
             if item
@@ -1054,8 +1075,12 @@ pub async fn list_sessions(
             if !workspaces_match(directory, workspace) {
                 return None;
             }
+            let id = item["id"].as_str().unwrap_or_default().to_string();
+            if id.is_empty() || !seen.insert(id.clone()) {
+                return None;
+            }
             Some(ThreadSummary {
-                id: item["id"].as_str().unwrap_or_default().to_string(),
+                id,
                 title: item["title"].as_str().unwrap_or("未命名会话").to_string(),
                 preview: None,
                 workspace: Some(directory.to_string()),
@@ -1064,7 +1089,24 @@ pub async fn list_sessions(
                     .map(|ms| ms.to_string()),
             })
         })
-        .collect())
+        .collect();
+
+    sessions.sort_by(|left, right| {
+        let left_time = left
+            .updated_at
+            .as_deref()
+            .and_then(|value| value.parse::<i64>().ok())
+            .unwrap_or(0);
+        let right_time = right
+            .updated_at
+            .as_deref()
+            .and_then(|value| value.parse::<i64>().ok())
+            .unwrap_or(0);
+        right_time.cmp(&left_time)
+    });
+    sessions.truncate(limit as usize);
+
+    Ok(sessions)
 }
 
 pub async fn load_session_history(

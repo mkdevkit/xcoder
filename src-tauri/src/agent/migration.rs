@@ -118,13 +118,17 @@ pub fn list_migratable_sessions(limit: u32) -> Result<Vec<MigratableSession>, St
         .query_map(params![limit], |row| {
             let directory: String = row.get(2)?;
             let orphan = directory.trim().is_empty() || !Path::new(&directory).exists();
+            let project_worktree: Option<String> = row.get(5)?;
+            let project_worktree = project_worktree.filter(|value| {
+                value == "/" || Path::new(value).exists()
+            });
             Ok(MigratableSession {
                 id: row.get(0)?,
                 title: row.get(1)?,
                 directory,
                 project_id: row.get(3)?,
                 updated_at: row.get(4)?,
-                project_worktree: row.get(5)?,
+                project_worktree,
                 orphan,
             })
         })

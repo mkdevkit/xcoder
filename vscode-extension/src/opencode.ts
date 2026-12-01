@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import * as vscode from "vscode";
+import { migrateSessionsInDatabase } from "./migration";
 import type {
   HistoryMessage,
   MigratableSession,
@@ -384,14 +385,47 @@ export class OpenCodeService {
   }
 
   async listSessions(workspace: string, limit = 50): Promise<ThreadSummary[]> {
-    const items = await this.request<Record<string, unknown>[]>(
-      `/session${this.query({
-        directory: workspace,
-        limit,
-        roots: "true",
-      })}`,
-    );
-    return (items ?? [])
+    let primary: Record<string, unknown>[] = [];
+    let primaryError: unknown;
+    try {
+      primary =
+        (await this.request<Record<string, unknown>[]>(
+          `/session${this.query({
+            directory: workspace,
+            limit,
+            roots: "true",
+          })}`,
+        )) ?? [];
+    } catch (error) {
+      primaryError = error;
+    }
+
+    let fallback: Record<string, unknown>[] = [];
+    try {
+      fallback =
+        (await this.request<Record<string, unknown>[]>(
+          `/experimental/session${this.query({
+            limit: Math.max(limit, 500),
+            roots: "true",
+            archived: "false",
+          })}`,
+        )) ?? [];
+    } catch {
+      fallback = [];
+    }
+
+    if (primary.length === 0 && fallback.length === 0 && primaryError) {
+      throw primaryError;
+    }
+
+    const byId = new Map<string, Record<string, unknown>>();
+    for (const item of [...primary, ...fallback]) {
+      const id = typeof item.id === "string" ? item.id : "";
+      if (!id || byId.has(id)) continue;
+      byId.set(id, item);
+    }
+
+    return Array.from(byId.values())
       .filter((item) => {
         const parent = item.parentID;
         return !(typeof parent === "string" && parent.length > 0);
@@ -414,7 +448,12 @@ export class OpenCodeService {
           updated_at: typeof updated === "number" ? String(updated) : undefined,
         };
       })
-      .filter((item) => !!item.id);
+      .filter((item) => !!item.id)
+      .sort(
+        (left, right) =>
+          Number(right.updated_at ?? 0) - Number(left.updated_at ?? 0),
+      )
+      .slice(0, limit);
   }
 
   async listMigratableSessions(limit = 500): Promise<MigratableSession[]> {
@@ -437,6 +476,8 @@ export class OpenCodeService {
         (typeof item.projectID === "string" && item.projectID) ||
         (typeof project.id === "string" && project.id) ||
         "";
+      const projectWorktree =
+        typeof project.worktree === "string" ? project.worktree : null;
       result.push({
         id,
         title:
@@ -446,7 +487,9 @@ export class OpenCodeService {
         directory,
         projectId,
         projectWorktree:
-          typeof project.worktree === "string" ? project.worktree : null,
+          projectWorktree && fs.existsSync(projectWorktree)
+            ? projectWorktree
+            : null,
         updatedAt: typeof time.updated === "number" ? time.updated : null,
         orphan: !directory || !fs.existsSync(directory),
       });
@@ -479,19 +522,14 @@ export class OpenCodeService {
       );
     }
 
-    for (const sessionID of unique) {
-      await this.request<null>("/experimental/control-plane/move-session", {
-        method: "POST",
-        body: JSON.stringify({
-          sessionID,
-          destination: { directory: workspace },
-          moveChanges: false,
-        }),
-      });
-    }
+    const migrated = migrateSessionsInDatabase(
+      unique,
+      targetProjectId,
+      workspace,
+    );
 
     return {
-      migrated: unique.length,
+      migrated,
       targetProjectId,
       targetDirectory: workspace,
     };
